@@ -1,0 +1,363 @@
+"""
+tests/test_production_hardening.py — Unit tests for production hardening additions:
+  - GET /health DB connectivity check (200 ok, 503 when DB fails)
+  - Optional OPS_API_KEY (X-Ops-Key) guard on /ops/* and /trace/*
+  - Standalone payswift/main.py HTTP handler (health, payouts, idempotency)
+"""
+
+import json
+import threading
+import urllib.request
+from http.server import ThreadingHTTPServer
+from fastapi.testclient import TestClient
+
+from sqlalchemy import inspect, text
+
+from app.db.models import Rider, OpsDispute, Settlement, init_db
+from app.db.seed import seed_database
+from app.db.session import SessionLocal, engine
+from app.agent.ops_actions import approve as ops_approve, reject as ops_reject
+from app.cache import app_cache, load_policy_text
+from app.main import app
+from payswift.main import PaySwiftHandler, _PaySwiftState
+
+
+def test_health_check_ok():
+    client = TestClient(app)
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "db": "ok"}
+
+
+def test_health_check_returns_503_on_db_error(monkeypatch):
+    class BrokenSession:
+        def execute(self, *args, **kwargs):
+            raise RuntimeError("DB unreachable")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("app.main.SessionLocal", lambda: BrokenSession())
+    client = TestClient(app)
+    resp = client.get("/health")
+    assert resp.status_code == 503
+    assert resp.json()["db"] == "unavailable"
+
+
+def test_ops_api_key_guard_enforced_when_set(monkeypatch):
+    client = TestClient(app)
+
+    # Bypassed when OPS_API_KEY is unset
+    monkeypatch.delenv("OPS_API_KEY", raising=False)
+    assert client.get("/ops/pending").status_code == 200
+    assert client.get("/trace/R001").status_code == 200
+
+    # Enforced when OPS_API_KEY is set
+    monkeypatch.setenv("OPS_API_KEY", "secret-ops-token")
+    assert client.get("/ops/pending").status_code == 401
+    assert client.get("/trace/R001").status_code == 401
+    assert client.post("/ops/pending/op-123/approve").status_code == 401
+    assert client.post("/ops/pending/op-123/reject").status_code == 401
+
+    assert client.get("/ops/pending", headers={"X-Ops-Key": "wrong"}).status_code == 401
+    assert client.get("/ops/pending", headers={"X-Ops-Key": "secret-ops-token"}).status_code == 200
+    assert client.get("/trace/R001", headers={"X-Ops-Key": "secret-ops-token"}).status_code == 200
+
+
+def test_standalone_payswift_server_idempotency():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaySwiftHandler)
+    server.state = _PaySwiftState()
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+            assert r.status == 200
+            assert json.loads(r.read().decode())["status"] == "ok"
+
+        payload = json.dumps({"rider_id": "R001", "amount": 50, "reference": "test"}).encode()
+        headers = {"Content-Type": "application/json", "Idempotency-Key": "k-123"}
+
+        req1 = urllib.request.Request(f"http://127.0.0.1:{port}/v1/payouts", data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req1, timeout=5) as r1:
+            res1 = json.loads(r1.read().decode())
+
+        req2 = urllib.request.Request(f"http://127.0.0.1:{port}/v1/payouts", data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req2, timeout=5) as r2:
+            res2 = json.loads(r2.read().decode())
+
+        assert res1["payout_id"] == res2["payout_id"]
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/payouts?rider_id=R001", timeout=5) as r3:
+            data = json.loads(r3.read().decode())["data"]
+            assert len(data) == 1
+            assert data[0]["amount"] == 50
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_init_db_adds_missing_email_column_and_seeds_email():
+    # Simulate an existing riders table created without the email column
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE IF EXISTS riders"))
+        conn.execute(text(
+            "CREATE TABLE riders (rider_id VARCHAR PRIMARY KEY, name VARCHAR, phone VARCHAR, city VARCHAR)"
+        ))
+
+    init_db()
+    cols = {c["name"] for c in inspect(engine).get_columns("riders")}
+    assert "email" in cols
+
+    seed_database()
+    db = SessionLocal()
+    try:
+        r1 = db.query(Rider).filter(Rider.rider_id == "R001").first()
+        assert r1 is not None
+        assert r1.name == "Ravi Kumar"
+        assert r1.email == "r001@rider.local"
+        assert r1.phone == "+919800000001"
+    finally:
+        db.close()
+
+
+def test_rider_login_history_and_admin_chat_sync(payswift_server):
+    seed_database()
+    client = TestClient(app)
+
+    # 1. Demo rider selector
+    riders_resp = client.get("/api/riders")
+    assert riders_resp.status_code == 200
+    assert len(riders_resp.json()) == 40
+    assert any(r["rider_id"] == "R001" and r["name"] == "Ravi Kumar" for r in riders_resp.json())
+
+    # 2. Login via ID, derived email, and derived phone
+    assert client.post("/api/riders/login", json={"identifier": "r1"}).status_code == 200
+    assert client.post("/api/riders/login", json={"identifier": "r001@rider.local"}).json()["rider_id"] == "R001"
+    assert client.post("/api/riders/login", json={"identifier": "9800000001"}).json()["rider_id"] == "R001"
+    assert client.post("/api/riders/login", json={"identifier": "nonexistent@x.com"}).status_code == 404
+
+    # 3. Create a pending Ops ticket and approve it -> should persist status update in rider chat history
+    db = SessionLocal()
+    db.add(OpsDispute(
+        dispute_id="op-sync01",
+        rider_id="R001",
+        trip_id="T1001",
+        type="approval",
+        amount=245.0,
+        reason="Amount exceeds Rs 200 auto-pay cap",
+        status="PENDING",
+        created_at="2026-09-22T10:00:00Z",
+    ))
+    db.add(Settlement(
+        key="trip:T1001",
+        rider_id="R001",
+        kind="underpaid",
+        amount=245,
+        channel="ops",
+        status="queued",
+        ref="op-sync01",
+        paid_on=None,
+        created_at="2026-09-22T10:00:00Z",
+    ))
+    db.commit()
+    db.close()
+
+    res = ops_approve("op-sync01")
+    assert res["status"] == "approved"
+
+    hist_resp = client.get("/api/riders/R001/history")
+    assert hist_resp.status_code == 200
+    hist = hist_resp.json()
+    assert hist["rider"]["rider_id"] == "R001"
+    assert any("Admin Update:" in m["text"] and "op-sync01" in m["text"] for m in hist["messages"])
+    assert any(t["id"] == "op-sync01" and t["status"] == "APPROVED" for t in hist["tickets"])
+    assert any(p["ref"] == "op-sync01" and p["status"] == "paid" for p in hist["payouts"])
+
+    # 4. Reject another ticket -> persists rejection notice in rider chat history
+    db = SessionLocal()
+    db.add(OpsDispute(
+        dispute_id="op-sync02",
+        rider_id="R001",
+        trip_id="T1002",
+        type="approval",
+        amount=19.0,
+        reason="Manual review",
+        status="PENDING",
+        created_at="2026-09-22T10:05:00Z",
+    ))
+    db.commit()
+    db.close()
+
+    rej_resp = client.post("/ops/pending/op-sync02/reject", json={"reason": "Verified GPS route match"})
+    assert rej_resp.status_code == 200
+    assert rej_resp.json()["status"] == "rejected"
+
+    hist_after_rej = client.get("/api/riders/R001/history").json()
+    assert any(
+        "op-sync02" in m["text"] and "Verified GPS route match" in m["text"]
+        for m in hist_after_rej["messages"]
+    )
+
+
+def test_ui_and_status_endpoints():
+    seed_database()
+    client = TestClient(app)
+    st = client.get("/api/status")
+    assert st.status_code == 200
+    st_json = st.json()
+    assert st_json["db"] == "ok"
+    assert st_json["counts"]["riders"] >= 1
+
+    preview = client.get("/api/ops/data-preview/riders")
+    assert preview.status_code == 200
+    assert preview.json()["table"] == "riders"
+    assert len(preview.json()["rows"]) >= 1
+
+    ui_resp = client.get("/ui/")
+    assert ui_resp.status_code == 200
+    assert "Dispute Resolution Desk" in ui_resp.text
+    assert "Rider Portal (Chat)" in ui_resp.text
+    assert "Admin Case Manager" in ui_resp.text
+    assert "+ New Dispute Thread" in ui_resp.text
+    assert "/api/chat/stream" in ui_resp.text
+    assert "sap" not in ui_resp.text.lower()
+    assert "joule" not in ui_resp.text.lower()
+
+
+def test_chat_stream_and_unique_thread_isolation(monkeypatch, payswift_server):
+    seed_database()
+    client = TestClient(app)
+
+    def fake_agent(rider_id, message, message_id="", received_at="", llm=None, thread_id=None):
+        return f"Checked **{message}** on thread `{thread_id or 'default'}` via PaySwift."
+
+    monkeypatch.setattr("app.main.process_dispute_message", fake_agent)
+
+    # Stream message into Thread A
+    resp_a = client.post("/api/chat/stream", json={
+        "message_id": "stream-msg-a1",
+        "rider_id": "R001",
+        "text": "2026-09-21 trip T1001 check karo",
+        "received_at": "2026-09-22T10:00:00Z",
+        "thread_id": "thr-alpha",
+    })
+    assert resp_a.status_code == 200
+    assert "text/event-stream" in resp_a.headers["content-type"]
+    body_a = resp_a.text
+    assert "event: status" in body_a
+    assert "event: token" in body_a
+    assert "event: done" in body_a
+    assert "thr-alpha" in body_a
+
+    # Stream message into Thread B
+    resp_b = client.post("/api/chat/stream", json={
+        "message_id": "stream-msg-b1",
+        "rider_id": "R001",
+        "text": "2026-09-20 trip T1002 check karo",
+        "received_at": "2026-09-22T10:05:00Z",
+        "thread_id": "thr-beta",
+    })
+    assert resp_b.status_code == 200
+    assert "thr-beta" in resp_b.text
+
+    # History filtered by thread_id isolates each thread cleanly
+    hist_a = client.get("/api/riders/R001/history?thread_id=thr-alpha").json()
+    assert len(hist_a["threads"]) == 2
+    assert len(hist_a["messages"]) == 2
+    assert all(m["thread_id"] == "thr-alpha" for m in hist_a["messages"])
+    assert any("T1001" in m["text"] for m in hist_a["messages"])
+    assert not any("T1002" in m["text"] for m in hist_a["messages"])
+
+    hist_b = client.get("/api/riders/R001/history?thread_id=thr-beta").json()
+    assert len(hist_b["messages"]) == 2
+    assert all(m["thread_id"] == "thr-beta" for m in hist_b["messages"])
+    assert any("T1002" in m["text"] for m in hist_b["messages"])
+
+
+def test_two_tier_read_cache_and_write_invalidation(monkeypatch, payswift_server):
+    seed_database()
+    app_cache.clear()
+    app_cache.reset_stats()
+    client = TestClient(app)
+
+    # 1. /api/riders MISS -> HIT
+    r_miss = client.get("/api/riders")
+    assert r_miss.status_code == 200
+    assert r_miss.headers.get("X-Cache") == "MISS"
+
+    r_hit = client.get("/api/riders")
+    assert r_hit.status_code == 200
+    assert r_hit.headers.get("X-Cache") == "HIT"
+
+    # 2. /api/riders/{rider_id}/history MISS -> HIT
+    h1 = client.get("/api/riders/R001/history")
+    assert h1.status_code == 200
+    assert h1.headers.get("X-Cache") == "MISS"
+
+    h2 = client.get("/api/riders/R001/history")
+    assert h2.status_code == 200
+    assert h2.headers.get("X-Cache") == "HIT"
+
+    # 3. Write invalidation via /api/chat -> next GET is MISS
+    monkeypatch.setattr(
+        "app.main.process_dispute_message",
+        lambda rider_id, message, message_id="", received_at="", llm=None, thread_id=None: "Reply ok",
+    )
+    chat_resp = client.post("/api/chat", json={
+        "message_id": "cache-msg-1",
+        "rider_id": "R001",
+        "text": "check payout",
+        "received_at": "2026-09-22T10:00:00Z",
+    })
+    assert chat_resp.status_code == 200
+
+    h3 = client.get("/api/riders/R001/history")
+    assert h3.status_code == 200
+    assert h3.headers.get("X-Cache") == "MISS"
+    assert any("check payout" in m["text"] for m in h3.json()["messages"])
+
+    # Warm again -> HIT, then Admin approve invalidates -> MISS
+    assert client.get("/api/riders/R001/history").headers.get("X-Cache") == "HIT"
+
+    db = SessionLocal()
+    db.add(OpsDispute(
+        dispute_id="op-cache01",
+        rider_id="R001",
+        trip_id="T1001",
+        type="approval",
+        amount=245.0,
+        reason="Over cap",
+        status="PENDING",
+        created_at="2026-09-22T10:10:00Z",
+    ))
+    db.commit()
+    db.close()
+
+    app_resp = client.post("/api/ops/disputes/op-cache01/approve")
+    assert app_resp.status_code == 200
+    h4 = client.get("/api/riders/R001/history")
+    assert h4.headers.get("X-Cache") == "MISS"
+    assert any("op-cache01" in m["text"] for m in h4.json()["messages"])
+
+    # 4. Policy loader caches policy.md and /api/status exposes cache telemetry
+    p1 = load_policy_text()
+    p2 = load_policy_text()
+    assert "25" in p1 and p1 == p2
+
+    st = client.get("/api/status").json()
+    assert "cache" in st
+    assert st["cache"]["backend"] == "memory"
+    assert st["cache"]["hits"] >= 3
+    assert st["cache"]["misses"] >= 4
+    assert st["cache"]["hit_rate"] > 0
+
+    # 5. SSE stream headers
+    stream_resp = client.post("/api/chat/stream", json={
+        "message_id": "cache-stream-1",
+        "rider_id": "R001",
+        "text": "hi",
+        "received_at": "2026-09-22T10:15:00Z",
+    })
+    assert stream_resp.headers.get("Cache-Control") == "no-cache"
+    assert stream_resp.headers.get("X-Accel-Buffering") == "no"

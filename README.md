@@ -1,0 +1,180 @@
+# DisputeAgent
+
+Autonomous, auditable payout dispute resolution platform for last-mile gig-economy delivery networks.
+
+Delivery riders frequently lose trust and daily earnings due to opaque surge calculations, missed multi-trip incentives, duplicate cancellation penalties, distance metric mismatches, and slow manual support queues. **DisputeAgent** solves this at scale by pairing conversational AI (Hinglish, Hindi, and English) with **deterministic financial auditing**, **PostgreSQL concurrency locks**, **idempotent payment execution**, and a **human-in-the-loop Operations Desk**.
+
+---
+
+## Engineering & Reliability Metrics
+
+| Dimension | Implemented Guarantees & Verified Benchmarks |
+| :--- | :--- |
+| **Automated Verification** | **106/106** unit & integration tests passing (`pytest`) + **24/24 (100%)** single-turn and multi-turn live LLM evaluation scenarios passing (`evals/run.py` against [data/conversations.json](data/conversations.json)), covering multi-turn pushback, IDOR spoofing defense, duplicate webhook retries, IST midnight boundaries, and automatic `Groq` $\rightarrow$ `Gemini` `429` failover. |
+| **Benchmark Dataset Scale** | **40** riders (`data/riders.csv`), **3,314** trips (`data/trips.csv`, including **222** metre-to-km anomalies where `distance_km > 100` and **10** duplicate `trip_id` rows), **3,222** payout ledger lines (`data/payout_lines.csv`), and **24** end-to-end conversations (`data/conversations.json`). |
+| **Financial Precision & Guardrails** | Deterministic symmetric half-up rounding (`round_half_up` / `ROUND_HALF_UP` semantics in [calculator.py](app/agent/calculator.py)) with zero LLM-controlled payout amounts, `<= ₹200` auto-settlement ceiling, `1` auto-payout per rider per IST day rate cap, and strict 7-calendar-day IST eligibility window. |
+| **Concurrency & Idempotency** | Zero duplicate disbursements via PostgreSQL `pg_advisory_xact_lock`, unique incoming `message_id` claim locks, unique `Settlement.key` reservations, and deterministic SHA-1 PaySwift `Idempotency-Key` headers. |
+| **Latency & Caching** | Real-time SSE token streaming (`Cache-Control: no-cache`, `X-Accel-Buffering: no`), `Groq -> Gemini` model fallback chain, and Two-Tier Read Caching (`Redis` with bounded 512-key in-memory `TTLCache` fallback, `15s`/`60s`/`300s` TTLs, and write-through invalidation). |
+| **Auditability & Governance** | Immutable per-turn `TraceStep` execution logs, `OpsDispute` human-in-the-loop approval queue with deterministic math breakdowns, and real-time rider chat synchronization. |
+
+---
+
+## Evolution: Baseline Prototype vs. Current Production System
+
+| Capability | Initial Baseline | Current Production System |
+| :--- | :--- | :--- |
+| **End-to-End Eval & Test Reliability** | `0/24 (0%)` failing due to decommissioned model calls, LangGraph signature mismatches, and unseeded tables. | **`24/24 (100%)`** live HTTP single & multi-turn evals (`data/conversations.json`: pushback, IDOR spoofing defense, webhook retries, IST boundaries, `429` failover) + **`106/106`** automated `pytest` tests passing. |
+| **Money Movement & Calculation** | LLM-generated plain-text payout promises and model-supplied amounts vulnerable to arithmetic drift and pushback. | **Server-side deterministic engine** ([calculator.py](app/agent/calculator.py), [settlement.py](app/agent/settlement.py)): zero LLM `amount`/`rider_id` inputs, `round_half_up` (`ROUND_HALF_UP` semantics), metre-to-km normalization (`> 100` across 222 rows), duplicate `trip_id` dedupe, 7-day IST window, `<= ₹200` auto-pay & 1/day caps. |
+| **Concurrency & Idempotency** | Parallel tool calls bypassed daily caps; duplicate webhook retries triggered double payouts; sandbox key collisions. | **PostgreSQL `pg_advisory_xact_lock`**, atomic `message_id` claim locks, unique `Settlement.key` reservations, and deterministic SHA-1 PaySwift `Idempotency-Key` headers. |
+| **LLM Availability & Fault Tolerance** | Single-model dependency prone to `400/404` deprecations and `429` daily quota lockouts. | **Multi-provider `.with_fallbacks(...)` chain** (`Groq` $\rightarrow$ `Gemini` automatic `429` failover) + pre-LLM rider validation and graceful Ops escalation on double-failure. |
+| **Response Latency & Caching** | Synchronous full-turn blocking with repeated uncached DB queries. | **Real-time SSE streaming** (`POST /api/chat/stream` with anti-buffering headers) + **Two-Tier Read Cache** (`Redis` / 512-key `TTLCache`, `X-Cache: HIT/MISS`, write-through invalidation). |
+| **Operations & Rider Experience** | Raw API endpoints with basic static queue viewer and no persistent rider portal. | **Dual-role Enterprise Operations Workspace** ([ops-ui/index.html](ops-ui/index.html)): **Admin Case Manager** (3-column worklist, math breakdown, trace audit, clickable table previews, `X-Ops-Key`) + **Rider Portal** (multi-thread chat, optimistic UI, Admin status sync). |
+| **Deployment Readiness** | Missing payment rail service, hardcoded Compose values, and manual table seeding. | **Standalone `payswift/` service + embedded daemon fallback**, non-destructive `init_db()` schema upgrades, CSV auto-seeding (40 riders, 3,314 trips, 3,222 payout lines), and parameterized `docker-compose.yml`. |
+
+> For the detailed phase-by-phase engineering retrospective (`0/24` $\rightarrow$ `24/24`), see [docs/improved_stage.md](docs/improved_stage.md).
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    RP["Rider Portal (/ui)"] -->|"POST /api/chat/stream (SSE)"| API["FastAPI Service (app/main.py)"]
+    OP["Admin Case Manager (/ui)"] -->|"GET /api/ops/* & POST approve/reject"| API
+
+    API -->|"Read Cache (15s / 60s / 300s)"| CACHE["TwoTierCache (app/cache.py)"]
+    CACHE -->|"Primary (REDIS_URL)"| REDIS["Redis"]
+    CACHE -->|"Fallback (512-key TTLCache)"| MEM["In-Memory Cache"]
+
+    API -->|"Pre-LLM Validation & ReAct Loop"| AG["LangGraph Agent (app/agent/core.py)"]
+    AG -->|"Fallback Chain"| LLM["Groq (gpt-oss-120b / 20b) -> Gemini 2.5 Flash"]
+    AG -->|"Request-Scoped Tools (No amount arg)"| TOOLS["Tools (app/agent/tools.py)"]
+
+    TOOLS -->|"Deterministic Audit & 7-Day IST Policy"| CALC["Calculator (app/agent/calculator.py)"]
+    TOOLS -->|"pg_advisory_xact_lock + Rs 200 Cap"| SETTLE["Settlement Engine (app/agent/settlement.py)"]
+
+    SETTLE -->|"Idempotent Payout"| PS["PaySwift Rail (port 8081)"]
+    SETTLE -->|"Exceeds Rs 200 or 2nd Payout/Day"| OPS["Ops Approval Queue"]
+    API -->|"SQLAlchemy + Auto-Migration"| DB["PostgreSQL / Supabase"]
+    OPS -->|"Approve / Reject + Chat Sync"| DB
+```
+
+---
+
+## End-to-End Request Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Rider Portal (/ui)
+    participant API as FastAPI (/api/chat/stream)
+    participant C as TwoTierCache
+    participant AG as LangGraph ReAct Agent
+    participant DB as PostgreSQL
+    participant PS as PaySwift (8081)
+
+    R->>R: Render optimistic rider bubble + typing indicator
+    R->>API: POST /api/chat/stream (rider_id, thread_id, message_id)
+    API-->>R: SSE event: status ("Checking trip & payout records...")
+    API->>DB: Claim unique message_id in conversation_messages
+    API->>AG: Invoke process_dispute_message(thread_id)
+    AG->>DB: Execute inspect_trip / audit_day (log TraceStep)
+    API-->>R: SSE event: status ("Evaluating 7-day & Rs 200 policy rules...")
+    AG->>DB: Acquire pg_advisory_xact_lock + reserve Settlement row
+    alt Day Total <= Rs 200 AND First Auto-Pay Today (IST)
+        AG->>PS: POST /v1/payouts (SHA-1 Idempotency-Key)
+        PS-->>AG: 200 OK (payout_id)
+        API-->>R: SSE event: status ("Settling via PaySwift...")
+    else Day Total > Rs 200 OR 2nd Auto-Pay Today
+        AG->>DB: Create OpsDispute (PENDING)
+    end
+    API->>DB: Persist reply_text + agent ConversationMessage
+    API->>C: invalidate_rider_cache(rider_id)
+    API-->>R: SSE event: token (streamed words) + event: done
+    R->>R: Finalize message bubble & refresh sidebar tickets
+```
+
+---
+
+## Division of Responsibilities: Model vs. Deterministic Code
+
+| Responsibility | Handled By | Implementation & Guarantees |
+| :--- | :--- | :--- |
+| **Language Understanding & Dialogue** | LLM (`Groq` $\rightarrow$ `Gemini`) | Interprets Hinglish, Hindi, and English intent; requests missing dates/trip IDs; synthesizes concise responses (max 4 sentences). |
+| **Tool Routing** | LangGraph ReAct Loop | Selects investigation and resolution tools (`inspect_trip`, `audit_day`, `check_payout_history`, `settle_owed`, `escalate_to_ops`). |
+| **Fare & Incentive Math** | [calculator.py](app/agent/calculator.py) | Base fare (`₹25 + ₹6/km` after 2 km) $\times$ surge with `round_half_up`, `>= 12` trip `₹150` daily incentive, duplicate `₹10` penalty detection, and metre-to-km normalization (`> 100` $\rightarrow$ `/ 1000`). |
+| **Money Movement & Caps** | [settlement.py](app/agent/settlement.py) | Recomputes exact amounts server-side (`settle_owed` accepts no `amount` or `rider_id` parameters); enforces `<= ₹200` auto-pay cap and 1 auto-pay/rider/IST-day limit. |
+| **Account Isolation** | [tools.py](app/agent/tools.py) | All tools bind to a verified `RequestContext` after pre-LLM rider validation (`normalize_rider_id`). |
+| **Read Caching & Invalidation** | [cache.py](app/cache.py) | Caches `GET /api/riders` (60s), `GET /api/riders/{rider_id}/history` (15s), and `load_policy_text()` for `docs/policy.md` (300s) with `X-Cache: HIT/MISS` headers and write-through invalidation. |
+
+---
+
+## Quick Start
+
+### 1. Local Single-Process Run (Embedded PaySwift Fallback)
+
+When `PAYSWIFT_BASE_URL` targets local port `8081` and no external PaySwift container is running, FastAPI's startup lifespan automatically launches the PaySwift sandbox in a background daemon thread.
+
+```powershell
+# 1. Create virtual environment and install dependencies
+uv venv --python 3.11 .venv
+uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt -r requirements-dev.txt
+
+# 2. Configure environment variables
+Copy-Item .env.example .env
+# Edit .env with your DATABASE_URL, GROQ_API_KEY, and GOOGLE_API_KEY
+
+# 3. Start the application (serves API + /ui Operations Console + embedded PaySwift)
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+Open **`http://localhost:8000/ui`** to access both the **Admin Case Manager** and **Rider Portal (Chat)**.
+
+### 2. Docker Compose (PostgreSQL + PaySwift + FastAPI)
+
+```powershell
+docker compose up --build
+```
+
+Services started:
+- `db`: PostgreSQL 15 (`5432`) with healthcheck
+- `payswift`: Standalone PaySwift sandbox (`8081`) with healthcheck
+- `web`: FastAPI API + Operations UI (`8000`)
+
+### 3. Single-Service Cloud Deployment (Render / Railway)
+
+- **Build Command:** `pip install -r requirements.txt`
+- **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- **Recommended Production Settings:**
+  - Use an IPv4-reachable PostgreSQL connection string (e.g., Supabase Session Pooler URI) for `DATABASE_URL`.
+  - Set `PAYSWIFT_BASE_URL=http://127.0.0.1:8081` for single-container auto-start (or point to a dedicated PaySwift/payout service).
+  - Set `ALLOW_RESET=0` to disable runtime state resets.
+  - Set `OPS_API_KEY` to protect `/ops/*`, `/api/ops/*`, and `/trace/*` endpoints via the `X-Ops-Key` header.
+
+---
+
+## Environment Variables
+
+| Variable | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `DATABASE_URL` | Yes | `postgresql://user:password@localhost:5432/dispute_agent` | PostgreSQL (or SQLite for tests) SQLAlchemy connection string. |
+| `PAYSWIFT_BASE_URL` | Yes | `http://localhost:8081` | PaySwift payout service URL (auto-falls back to localhost outside Docker; auto-starts embedded daemon on `8081` when unreachable). |
+| `GROQ_API_KEY` | At least 1 LLM key | — | Groq API key for primary `openai/gpt-oss-120b` and `20b` models. |
+| `GOOGLE_API_KEY` | At least 1 LLM key | — | Google Gemini API key for `gemini-2.5-flash` fallback. |
+| `LLM_ORDER` | No | `groq:openai/gpt-oss-120b,groq:openai/gpt-oss-20b,gemini:gemini-2.5-flash` | Comma-separated `provider:model` fallback priority list. |
+| `REDIS_URL` | No | `""` | Optional Redis connection URL for distributed read caching (falls back to bounded 512-key in-memory `TTLCache`). |
+| `OPS_API_KEY` | No (Prod recommended) | `""` | Optional shared secret enforced via `X-Ops-Key` header on `/ops/*`, `/api/ops/*`, and `/trace/*`. |
+| `ALLOW_RESET` | No | `0` | Set to `1` in local/staging test environments to enable `POST /reset`. |
+
+---
+
+## Verification & Evaluation Suites
+
+```powershell
+# Run all 106 unit, concurrency, cache, and API hardening tests
+.\.venv\Scripts\python.exe -m pytest -v
+
+# Run all 24 single-turn & multi-turn live LLM scenarios in data/conversations.json
+# (targets http://localhost:8000 if running, else runs --in-process automatically)
+.\.venv\Scripts\python.exe evals/run.py
+```
